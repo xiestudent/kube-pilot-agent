@@ -46,22 +46,112 @@ def get_nodes():
     return nodes
 
 
+def get_node_detail(node_name: str):
+    """
+    查询指定 Kubernetes 节点的详细状态。
+    当前使用 Mock 数据。
+    """
+
+    print(f"\n[Tool] 正在查询节点详情：{node_name}")
+
+    if node_name == "node02":
+        return {
+            "name": "node02",
+            "status": "NotReady",
+            "conditions": [
+                {
+                    "type": "Ready",
+                    "status": "False",
+                    "reason": "KubeletNotReady",
+                    "message": "Kubelet stopped posting node status.",
+                },
+                {"type": "MemoryPressure", "status": "False"},
+                {"type": "DiskPressure", "status": "False"},
+                {"type": "PIDPressure", "status": "False"},
+            ],
+            "capacity": {"cpu": "16", "memory": "32Gi"},
+        }
+
+    return {
+        "name": node_name,
+        "status": "Ready",
+        "conditions": [{"type": "Ready", "status": "True"}],
+    }
+
+
+def get_node_events(node_name: str):
+    """
+    查询指定 Kubernetes 节点的事件。
+    当前使用 Mock 数据。
+    """
+
+    print(f"\n[Tool] 正在查询节点事件：{node_name}")
+
+    if node_name == "node02":
+        return [
+            {
+                "type": "Warning",
+                "reason": "NodeNotReady",
+                "message": "Node node02 status is now: NodeNotReady",
+            },
+            {
+                "type": "Warning",
+                "reason": "NodeStatusUnknown",
+                "message": "Kubelet stopped posting node status.",
+            },
+        ]
+
+    return []
+
+
 # ==========================================
 # 3. 向大模型声明工具
 # ==========================================
+
 
 tools = [
     {
         "type": "function",
         "function": {
             "name": "get_nodes",
-            "description": (
-                "获取 Kubernetes 集群所有节点的信息，"
-                "包括节点名称、运行状态、CPU和内存容量。"
-            ),
+            "description": "查询 Kubernetes 集群所有节点及其运行状态。",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_node_detail",
+            "description": "查询指定 Kubernetes 节点的详细状态，包括 Conditions、CPU和内存容量。发现 NotReady 节点后，应调用该工具进一步分析。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_name": {
+                        "type": "string",
+                        "description": "Kubernetes 节点名称",
+                    }
+                },
+                "required": ["node_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_node_events",
+            "description": "查询指定 Kubernetes 节点的相关事件，帮助分析节点异常原因。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_name": {
+                        "type": "string",
+                        "description": "Kubernetes 节点名称",
+                    }
+                },
+                "required": ["node_name"],
+            },
+        },
+    },
 ]
 
 
@@ -72,64 +162,120 @@ tools = [
 messages = [
     {
         "role": "system",
-        "content": (
-            "你是一个 Kubernetes 智能运维助手。"
-            "当用户询问集群节点实时状态时，"
-            "必须调用 get_nodes 工具获取数据，"
-            "不能凭空编造集群信息。"
-            "根据工具返回的数据，用中文回答。"
-        ),
+        "content": """
+你是一个 Kubernetes 智能运维助手。
+
+你的任务是检查 Kubernetes 集群状态，并分析发现的异常。
+
+工作要求：
+
+1. 用户要求检查集群时，首先调用 get_nodes。
+2. 如果发现 NotReady 节点，进一步调用 get_node_detail 获取节点详情。
+3. 根据节点详情，继续调用 get_node_events 查询相关事件。
+4. 根据实际查询结果分析故障原因。
+5. 如果证据不足，明确说明还需要哪些信息。
+6. 不要将推测当成确定结论。
+7. 不要编造工具返回的数据。
+8. 完成诊断后，输出结构化的中文诊断报告。
+
+当前接入的是模拟 Kubernetes 数据，报告中应明确说明数据来自模拟环境。
+""",
     },
     {
         "role": "user",
-        "content": "帮我查询当前 Kubernetes 集群有多少个节点，分别是什么状态？",
+        "content": "检查一下 Kubernetes 集群有没有异常，如果有，请分析异常原因。",
     },
 ]
 
 
 # ==========================================
-# 5. 第一次请求：让模型决定是否调用工具
+# 工具注册表
 # ==========================================
 
-print("正在请求 DeepSeek...")
-
-response = client.chat.completions.create(
-    model=MODEL,
-    messages=messages,
-    tools=tools,
-    tool_choice="auto",
-    extra_body={"thinking": {"type": "disabled"}},
-)
-
-assistant_message = response.choices[0].message
+TOOL_REGISTRY = {
+    "get_nodes": get_nodes,
+    "get_node_detail": get_node_detail,
+    "get_node_events": get_node_events,
+}
 
 
 # ==========================================
-# 6. 处理模型返回的工具调用
+# 工具分发器
 # ==========================================
 
-if assistant_message.tool_calls:
 
-    # 保存模型的工具调用消息
+def execute_tool(tool_name: str, arguments: dict):
+    """
+    根据模型返回的工具名称，执行对应的 Python 函数。
+    """
+
+    print(f"\n[Dispatcher] 收到工具请求：{tool_name}")
+    print(f"[Dispatcher] 工具参数：{arguments}")
+
+    # 通过白名单查找函数
+    tool_function = TOOL_REGISTRY.get(tool_name)
+
+    if tool_function is None:
+        return {"error": f"不允许调用工具：{tool_name}"}
+
+    try:
+        # 执行对应的 Python 函数
+        result = tool_function(**arguments)
+
+        return result
+
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {str(e)}"}
+
+
+# ==========================================
+# Agent Loop
+# ==========================================
+
+MAX_TOOL_ROUNDS = 5
+
+print("\n========== KubePilot Agent 启动 ==========\n")
+
+for round_index in range(1, MAX_TOOL_ROUNDS + 1):
+
+    print(f"\n========== Agent 第 {round_index} 轮 ==========")
+
+    # 1. 请求大模型
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=messages,
+        tools=tools,
+        tool_choice="auto",
+        extra_body={"thinking": {"type": "disabled"}},
+    )
+
+    assistant_message = response.choices[0].message
+
+    # 2. 判断模型是否还需要调用工具
+    if not assistant_message.tool_calls:
+
+        print("\n========== Agent 最终回答 ==========\n")
+
+        print(assistant_message.content or "模型没有返回文本")
+
+        break
+
+    # 3. 保存模型返回的工具调用消息
     messages.append(assistant_message.model_dump(exclude_none=True))
 
+    # 4. 执行模型要求的工具
     for tool_call in assistant_message.tool_calls:
 
         tool_name = tool_call.function.name
 
         arguments = json.loads(tool_call.function.arguments or "{}")
 
-        print(f"\n模型选择的工具：{tool_name}")
-        print(f"工具参数：{arguments}")
+        # 通过 Dispatcher 执行工具
+        result = execute_tool(tool_name, arguments)
 
-        if tool_name == "get_nodes":
-            result = get_nodes()
-        else:
-            raise ValueError(f"不允许调用该工具：{tool_name}")
+        print(f"\n[Tool Result] {result}")
 
-        print("工具执行完成！")
-
-        # 将工具执行结果返回给模型
+        # 5. 将工具执行结果返回给模型
         messages.append(
             {
                 "role": "tool",
@@ -138,11 +284,10 @@ if assistant_message.tool_calls:
             }
         )
 
-    # ======================================
-    # 7. 第二次请求：模型根据工具结果回答
-    # ======================================
+else:
 
-    print("\n正在让模型分析节点数据...")
+    # 6. 达到最大工具调用轮数，强制进入总结阶段
+    print("\n[Agent] 已达到最大工具调用轮数，停止继续调用工具。")
 
     final_response = client.chat.completions.create(
         model=MODEL, messages=messages, extra_body={"thinking": {"type": "disabled"}}
@@ -151,7 +296,3 @@ if assistant_message.tool_calls:
     print("\n========== Agent 最终回答 ==========\n")
 
     print(final_response.choices[0].message.content)
-
-else:
-    print("模型没有调用工具：")
-    print(assistant_message.content)
