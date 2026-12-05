@@ -4,6 +4,32 @@ import json
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class AgentState:
+
+    # 对话上下文
+    messages: list[dict[str, Any]] = field(default_factory=list)
+
+    # 当前执行轮次
+    round_index: int = 0
+
+    # 最大执行轮次
+    max_rounds: int = 5
+
+    # Agent 运行状态
+    status: str = "running"
+
+    # 工具调用历史
+    tool_history: list[dict[str, Any]] = field(default_factory=list)
+
+    # 最终回答
+    final_answer: str = ""
+
+
 # ==========================================
 # 1. 初始化配置
 # ==========================================
@@ -232,67 +258,95 @@ def execute_tool(tool_name: str, arguments: dict):
 # Agent Loop
 # ==========================================
 
-MAX_TOOL_ROUNDS = 5
 
-print("\n========== KubePilot Agent 启动 ==========\n")
+def run_agent(state: AgentState) -> AgentState:
 
-for round_index in range(1, MAX_TOOL_ROUNDS + 1):
+    while state.round_index < state.max_rounds:
 
-    print(f"\n========== Agent 第 {round_index} 轮 ==========")
+        state.round_index += 1
 
-    # 1. 请求大模型
-    response = client.chat.completions.create(
-        model=MODEL,
-        messages=messages,
-        tools=tools,
-        tool_choice="auto",
-        extra_body={"thinking": {"type": "disabled"}},
-    )
+        print(f"\n========== Agent 第 {state.round_index} 轮 ==========")
 
-    assistant_message = response.choices[0].message
-
-    # 2. 判断模型是否还需要调用工具
-    if not assistant_message.tool_calls:
-
-        print("\n========== Agent 最终回答 ==========\n")
-
-        print(assistant_message.content or "模型没有返回文本")
-
-        break
-
-    # 3. 保存模型返回的工具调用消息
-    messages.append(assistant_message.model_dump(exclude_none=True))
-
-    # 4. 执行模型要求的工具
-    for tool_call in assistant_message.tool_calls:
-
-        tool_name = tool_call.function.name
-
-        arguments = json.loads(tool_call.function.arguments or "{}")
-
-        # 通过 Dispatcher 执行工具
-        result = execute_tool(tool_name, arguments)
-
-        print(f"\n[Tool Result] {result}")
-
-        # 5. 将工具执行结果返回给模型
-        messages.append(
-            {
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": json.dumps(result, ensure_ascii=False),
-            }
+        # 1. 请求大模型
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=state.messages,
+            tools=tools,
+            tool_choice="auto",
+            extra_body={"thinking": {"type": "disabled"}},
         )
 
-else:
+        assistant_message = response.choices[0].message
 
-    # 6. 达到最大工具调用轮数，强制进入总结阶段
-    print("\n[Agent] 已达到最大工具调用轮数，停止继续调用工具。")
+        # 2. 判断是否需要继续调用工具
+        if not assistant_message.tool_calls:
 
-    final_response = client.chat.completions.create(
-        model=MODEL, messages=messages, extra_body={"thinking": {"type": "disabled"}}
-    )
+            state.final_answer = assistant_message.content or ""
+            state.status = "completed"
 
-    print("\n========== Agent 最终回答 ==========\n")
+            break
 
-    print(final_response.choices[0].message.content)
+        # 3. 保存模型的工具调用请求
+        state.messages.append(assistant_message.model_dump(exclude_none=True))
+
+        # 4. 执行工具
+        for tool_call in assistant_message.tool_calls:
+
+            tool_name = tool_call.function.name
+
+            arguments = json.loads(tool_call.function.arguments or "{}")
+
+            result = execute_tool(tool_name, arguments)
+
+            # 5. 记录工具执行历史
+            state.tool_history.append(
+                {
+                    "round": state.round_index,
+                    "tool_name": tool_name,
+                    "arguments": arguments,
+                    "result": result,
+                    "success": not (isinstance(result, dict) and "error" in result),
+                }
+            )
+
+            # 6. 将工具结果加入上下文
+            state.messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": json.dumps(result, ensure_ascii=False),
+                }
+            )
+
+    else:
+
+        # 达到最大轮次，进入总结阶段
+        state.status = "max_rounds"
+
+        final_response = client.chat.completions.create(
+            model=MODEL,
+            messages=state.messages,
+            extra_body={"thinking": {"type": "disabled"}},
+        )
+
+        state.final_answer = final_response.choices[0].message.content or ""
+
+        state.status = "completed_after_limit"
+
+    return state
+
+
+# 初始化 Agent 状态
+state = AgentState(messages=messages.copy())
+
+# 启动 Agent
+state = run_agent(state)
+
+# 输出结果
+print("\n========== 最终诊断报告 ==========")
+print(state.final_answer)
+
+print("\n========== Agent 执行统计 ==========")
+print("执行轮次：", state.round_index)
+print("工具调用次数：", len(state.tool_history))
+print("执行状态：", state.status)
